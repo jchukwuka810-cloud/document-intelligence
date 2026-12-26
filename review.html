@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review documents</title>
+<style>
+  body{font:15px "Segoe UI",sans-serif;margin:0;background:#eef1f0;color:#17231f}
+  header{background:#153f35;color:#fff;padding:12px 20px;display:flex;gap:16px;flex-wrap:wrap;align-items:center}
+  h1{font-size:20px;margin:0 auto 0 0}
+  main{display:grid;grid-template-columns:240px 1fr 1fr;gap:16px;padding:16px}
+  @media(max-width:900px){main{grid-template-columns:1fr}}
+  button{font:inherit;padding:8px 14px;border:1px solid #153f35;background:#fff;color:#153f35;border-radius:4px;cursor:pointer}
+  .primary{background:#153f35;color:#fff}
+  #list button{display:block;width:100%;text-align:left;margin-bottom:6px}
+  iframe{width:100%;height:75vh;border:1px solid #bbc7c2;background:#fff}
+  label{display:block;margin-bottom:8px}
+  input,select{font:inherit;width:100%;box-sizing:border-box;padding:6px}
+  .row{display:grid;grid-template-columns:2fr 1fr 1fr 1fr;gap:4px;margin-bottom:4px}
+  #flags{background:#fff1c9;border-left:5px solid #b97800;padding:10px;margin-bottom:12px}
+  #flags:empty{display:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>Review documents</h1>
+  <input type="file" id="file" accept=".pdf,.png,.jpg,.jpeg" style="width:auto">
+  <button id="upload">Upload and read</button>
+  <span id="message" role="status"></span>
+</header>
+<main>
+  <nav id="list"></nav>
+  <div><iframe id="preview" title="Original document"></iframe></div>
+  <section>
+    <div id="flags"></div>
+    <div id="fields"></div>
+    <div id="items"></div>
+    <p>
+      <button id="read">Read with AI</button>
+      <button id="save">Save changes</button>
+      <button id="approve" class="primary">Save and approve</button>
+    </p>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const fields = {vendor:"Vendor", invoice_number:"Invoice or receipt number",
+  document_date:"Date", currency:"Currency", category:"Category",
+  subtotal:"Subtotal", tax:"Tax", total:"Total"};
+const itemKeys = ["description","quantity","unit_price","amount"];
+let current = null;
+
+for (const [key, text] of Object.entries(fields)) {
+  const label = document.createElement("label");
+  label.textContent = text;
+  const input = document.createElement(key === "currency" ? "select" : "input");
+  if (key === "currency")
+    for (const c of ["","NGN","USD","GBP","EUR"]) input.add(new Option(c, c));
+  if (key === "document_date") input.type = "date";
+  input.id = key;
+  label.append(input);
+  $("fields").append(label);
+}
+
+async function api(url, options) {
+  const response = await fetch(url, options);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const d = data.detail;
+    throw new Error(typeof d === "string" ? d : "Check the values you typed. Use plain numbers, without commas.");
+  }
+  return data;
+}
+
+async function run(text, task) {
+  $("message").textContent = text;
+  document.querySelectorAll("button").forEach(b => b.disabled = true);
+  try { $("message").textContent = await task() || ""; }
+  catch (error) { $("message").textContent = error.message; }
+  document.querySelectorAll("button").forEach(b => b.disabled = false);
+  setButtons();
+}
+
+function setButtons() {
+  const status = current && current.status;
+  $("read").disabled = !current || status === "approved";
+  $("save").disabled = $("approve").disabled = status !== "needs_review";
+}
+
+async function loadList() {
+  const documents = await api("/documents");
+  $("list").replaceChildren(...documents.map(d => {
+    const b = document.createElement("button");
+    const state = d.status === "approved" ? "Approved"
+      : d.status === "uploaded" ? "Not read yet"
+      : d.problems > 0 ? d.problems + " problem(s)" : "Ready to approve";
+    b.textContent = `${d.id}. ${d.vendor || d.file_name} (${state})`;
+    b.onclick = () => run("Opening...", () => open(d.id));
+    return b;
+  }));
+}
+
+async function open(id) {
+  current = await api("/documents/" + id);
+  $("preview").src = `/documents/${id}/file`;
+  for (const key in fields) $(key).value = current[key] ?? "";
+  $("flags").replaceChildren(...current.flags.map(message => {
+    const p = document.createElement("div");
+    p.textContent = message;
+    return p;
+  }));
+  $("items").replaceChildren(...current.line_items.map(item => {
+    const row = document.createElement("div");
+    row.className = "row";
+    for (const key of itemKeys) {
+      const input = document.createElement("input");
+      input.value = item[key] ?? "";
+      input.setAttribute("aria-label", key.replace("_", " "));
+      row.append(input);
+    }
+    return row;
+  }));
+}
+
+async function save() {
+  const body = {};
+  for (const key in fields) body[key] = $(key).value.trim() || null;
+  body.line_items = [...$("items").children].map(row =>
+    Object.fromEntries(itemKeys.map((key, i) => [key, row.children[i].value.trim() || null])));
+  await api("/documents/" + current.id, {method:"PUT",
+    headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+  await open(current.id);
+  await loadList();
+}
+
+$("save").onclick = () => run("Saving...", async () => { await save(); return "Saved"; });
+
+$("approve").onclick = () => run("Saving...", async () => {
+  await save();
+  if (current.flags.length && !confirm("This document still has problems. Approve anyway?"))
+    return "Saved, not approved";
+  await api(`/documents/${current.id}/approve`, {method:"POST"});
+  await open(current.id);
+  await loadList();
+  return "Approved";
+});
+
+async function read(id) {
+  await api(`/documents/${id}/extract`, {method:"POST"});
+  await open(id);
+  await loadList();
+}
+
+$("read").onclick = () => run("Reading. This can take a minute...", () => read(current.id));
+
+$("upload").onclick = () => run("Uploading and reading...", async () => {
+  if (!$("file").files[0]) return "Choose a file first";
+  const form = new FormData();
+  form.append("file", $("file").files[0]);
+  const result = await api("/upload", {method:"POST", body:form});
+  await loadList();
+  await open(result.document_id);
+  await read(result.document_id);
+  return "Ready for review";
+});
+$("preview").onload = () => {
+  const img = $("preview").contentDocument?.querySelector("img");
+  if (img) img.style.width = "100%";
+};
+
+run("Loading...", loadList);
+</script>
+</body>
+</html>
